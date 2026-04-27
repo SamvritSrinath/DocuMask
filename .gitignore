@@ -1,0 +1,27 @@
+# Pycache
+__pycache__/
+*.pyc
+
+# Logs
+logs/
+*.log
+
+# Environments
+env/
+venv/
+.env
+.env.local
+.env.development
+.env.test
+.env.production
+
+# IDEs
+.vscode/
+.idea/
+.cursor/
+.cursorrules
+.cursorignore
+.cursorignore
+
+# PDF inputs
+inputs/
