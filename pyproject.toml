@@ -7,10 +7,12 @@ requires-python = ">=3.11"
 dependencies = [
   "click==8.1.7",
   "loguru==0.7.2",
+  "numpy>=2.0",
   "pdf2image==1.17.0",
   "pdfplumber==0.11.4",
   "pikepdf==9.3.0",
   "Pillow==10.4.0",
+  "pytesseract==0.3.13",
   "rich==13.8.1",
   "scikit-image==0.24.0",
   "tqdm==4.67.1",

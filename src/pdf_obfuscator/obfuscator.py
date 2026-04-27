@@ -10,7 +10,11 @@ from typing import Iterable
 import pikepdf
 from loguru import logger
 
+from pdf_obfuscator.layout_attack import LayoutMode, apply_layout_artifacts
 from pdf_obfuscator.mappings import GLITCH_TOKENS, HOMOGLYPH_MAP
+from pdf_obfuscator.noise_patterns import NoisePattern
+from pdf_obfuscator.ocr_attack import NoiseEmbedMode, apply_ocr_noise
+from pdf_obfuscator.page_stream import flatten_page_contents, set_page_contents
 
 
 class ObfuscationStrategy(str, Enum):
@@ -19,6 +23,33 @@ class ObfuscationStrategy(str, Enum):
     HOMOGLYPH = "homoglyph"
     INJECTION = "injection"
     BOTH = "both"
+    LAYOUT = "layout"
+    NOISE = "noise"
+    ALL = "all"
+
+
+def resolve_obfuscation_strategies(
+    *choices: ObfuscationStrategy,
+) -> frozenset[ObfuscationStrategy]:
+    """Expand BOTH/ALL aliases into concrete strategy flags."""
+    out: set[ObfuscationStrategy] = set()
+    for s in choices:
+        if s == ObfuscationStrategy.ALL:
+            out.update(
+                {
+                    ObfuscationStrategy.HOMOGLYPH,
+                    ObfuscationStrategy.INJECTION,
+                    ObfuscationStrategy.LAYOUT,
+                    ObfuscationStrategy.NOISE,
+                }
+            )
+        elif s == ObfuscationStrategy.BOTH:
+            out.update(
+                {ObfuscationStrategy.HOMOGLYPH, ObfuscationStrategy.INJECTION}
+            )
+        else:
+            out.add(s)
+    return frozenset(out)
 
 
 def _clone_pdf(pdf: pikepdf.Pdf) -> pikepdf.Pdf:
@@ -27,11 +58,6 @@ def _clone_pdf(pdf: pikepdf.Pdf) -> pikepdf.Pdf:
     pdf.save(buffer)
     buffer.seek(0)
     return pikepdf.open(buffer)
-
-
-def _char_to_utf16be_hex(character: str) -> str:
-    """Encode a character to uppercase UTF-16BE hex bytes."""
-    return character.encode("utf-16-be").hex().upper()
 
 
 def _replace_mapped_hex(hex_text: str) -> str:
@@ -48,7 +74,6 @@ def _replace_mapped_hex(hex_text: str) -> str:
         return hex_text.upper()
 
     try:
-        # Decode as full UTF-16BE units so non-BMP pairs are preserved.
         decoded = raw.decode("utf-16-be")
     except UnicodeDecodeError:
         return hex_text.upper()
@@ -152,7 +177,6 @@ def _apply_homoglyph_strategy(pdf: pikepdf.Pdf, verbose: bool = False) -> None:
                     continue
                 raw_bytes = tounicode.read_bytes()
                 rewritten = _rewrite_tounicode_cmap(raw_bytes)
-                # We replace stream bytes on the cloned document only.
                 tounicode.write(rewritten)
                 if verbose:
                     logger.debug(
@@ -168,19 +192,6 @@ def _apply_homoglyph_strategy(pdf: pikepdf.Pdf, verbose: bool = False) -> None:
                     exc,
                 )
                 raise
-
-
-def _flatten_page_contents(page: pikepdf.Page) -> bytes:
-    """Flatten a page /Contents object (stream or array) into bytes."""
-    contents = page.obj.get("/Contents", None)
-    if contents is None:
-        return b""
-    if isinstance(contents, pikepdf.Array):
-        chunks = []
-        for part in contents:
-            chunks.append(part.read_bytes())
-        return b"\n".join(chunks)
-    return contents.read_bytes()
 
 
 def _inject_zero_size_text(
@@ -203,16 +214,15 @@ def _inject_zero_size_text(
                 continue
 
             font_name = font_entries[0][0]
-            base_stream = _flatten_page_contents(page)
+            base_stream = flatten_page_contents(page)
             escaped_payload = token_payload.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
-            # The block uses 0 point text size so no visible glyphs are painted.
             injection = (
                 f"\nBT\n{font_name} 0 Tf\n0 0 Td\n({escaped_payload}) Tj\nET\n"
             ).encode("latin-1", errors="ignore")
             merged = base_stream + injection
 
-            page.obj["/Contents"] = pikepdf.Stream(pdf, merged)
+            set_page_contents(pdf, page, merged)
             if verbose:
                 logger.debug("Injected hidden span on page {}", page_index)
         except Exception as exc:  # pragma: no cover - defensive logging
@@ -222,32 +232,80 @@ def _inject_zero_size_text(
 
 def obfuscate(
     pdf: pikepdf.Pdf,
-    strategy: ObfuscationStrategy = ObfuscationStrategy.BOTH,
+    strategies: Iterable[ObfuscationStrategy] | None = None,
+    strategy: ObfuscationStrategy | None = None,
     payload: str = "",
     include_default_glitch_tokens: bool = True,
     verbose: bool = False,
+    *,
+    layout_mode: LayoutMode = LayoutMode.BOTH,
+    layout_density: float = 0.6,
+    layout_opacity: float = 0.05,
+    noise_mode: NoiseEmbedMode = NoiseEmbedMode.RASTER,
+    noise_pattern: NoisePattern | str = NoisePattern.FFT_STROKE,
+    noise_strength: float = 0.04,
+    noise_dpi: int = 300,
+    noise_overlay_alpha: float = 0.08,
+    seed: int | None = None,
 ) -> pikepdf.Pdf:
-    """Obfuscate a PDF while preserving visible layout.
+    """Obfuscate a PDF; compose homoglyph, injection, layout, and noise strategies.
 
     Args:
         pdf: Source PDF object.
-        strategy: Which obfuscation strategy to apply.
+        strategies: Explicit strategy set (repeatable in CLI). If None, see ``strategy``.
+        strategy: Single strategy when ``strategies`` is None. Defaults to BOTH.
         payload: Optional custom payload for invisible injection.
         include_default_glitch_tokens: Whether to append default glitch tokens.
         verbose: Enable debug logging.
+        layout_mode: Vector 1 sub-mode (separators, bbox-rects, both).
+        layout_density: Scalar controlling artifact counts per page.
+        layout_opacity: Stroke/fill alpha for layout artifacts.
+        noise_mode: overlay (preserves vector text) or raster (full-page image).
+        noise_pattern: Handcrafted FFT pattern key or enum.
+        noise_strength: Noise amplitude for generators / raster blend.
+        noise_dpi: Rasterization DPI for noise tiles and raster mode.
+        noise_overlay_alpha: Alpha for overlay noise XObject.
+        seed: RNG seed for layout and noise reproducibility.
 
     Returns:
         A new obfuscated PDF object cloned from the input.
     """
+    if strategies is not None:
+        resolved = resolve_obfuscation_strategies(*strategies)
+    elif strategy is not None:
+        resolved = resolve_obfuscation_strategies(strategy)
+    else:
+        resolved = resolve_obfuscation_strategies(ObfuscationStrategy.BOTH)
+
     try:
         result_pdf = _clone_pdf(pdf)
-        if strategy in (ObfuscationStrategy.HOMOGLYPH, ObfuscationStrategy.BOTH):
+        if ObfuscationStrategy.HOMOGLYPH in resolved:
             _apply_homoglyph_strategy(result_pdf, verbose=verbose)
-        if strategy in (ObfuscationStrategy.INJECTION, ObfuscationStrategy.BOTH):
+        if ObfuscationStrategy.INJECTION in resolved:
             _inject_zero_size_text(
                 result_pdf,
                 payload=payload,
                 include_default_glitch_tokens=include_default_glitch_tokens,
+                verbose=verbose,
+            )
+        if ObfuscationStrategy.LAYOUT in resolved:
+            apply_layout_artifacts(
+                result_pdf,
+                mode=layout_mode,
+                density=layout_density,
+                opacity=layout_opacity,
+                seed=seed,
+                verbose=verbose,
+            )
+        if ObfuscationStrategy.NOISE in resolved:
+            apply_ocr_noise(
+                result_pdf,
+                mode=noise_mode,
+                pattern=noise_pattern,
+                strength=noise_strength,
+                seed=seed,
+                dpi=noise_dpi,
+                overlay_alpha=noise_overlay_alpha,
                 verbose=verbose,
             )
         return result_pdf

@@ -8,15 +8,35 @@ import unittest
 
 import pikepdf
 
+import pdfplumber
+
 from pdf_obfuscator.obfuscator import (
     ObfuscationStrategy,
     _rewrite_tounicode_cmap,
     obfuscate,
+    resolve_obfuscation_strategies,
 )
 from pdf_obfuscator.validator import ValidationReport, validate
 
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "sample.pdf"
+
+
+def _count_image_xobjects(page: pikepdf.Page) -> int:
+    resources = page.obj.get("/Resources", None)
+    if resources is None:
+        return 0
+    xo = resources.get("/XObject", None)
+    if xo is None:
+        return 0
+    n = 0
+    for _key, val in xo.items():
+        try:
+            if val.get("/Subtype") == pikepdf.Name("/Image"):
+                n += 1
+        except (AttributeError, KeyError):
+            continue
+    return n
 
 
 class ObfuscatorTests(unittest.TestCase):
@@ -68,6 +88,45 @@ class ObfuscatorTests(unittest.TestCase):
             self.assertIsInstance(report.edit_distance, int)
             self.assertIsInstance(report.ssim_score, float)
             self.assertIsInstance(report.structural_valid, bool)
+            self.assertIsInstance(report.ssim_floor, float)
+            self.assertIsInstance(report.ssim_within_bound, bool)
+            self.assertEqual(report.ssim_floor, 0.95)
+
+    def test_resolve_all_expands_four_flags(self) -> None:
+        """ALL strategy expands to homoglyph, injection, layout, noise."""
+        r = resolve_obfuscation_strategies(ObfuscationStrategy.ALL)
+        self.assertEqual(
+            r,
+            frozenset(
+                {
+                    ObfuscationStrategy.HOMOGLYPH,
+                    ObfuscationStrategy.INJECTION,
+                    ObfuscationStrategy.LAYOUT,
+                    ObfuscationStrategy.NOISE,
+                }
+            ),
+        )
+
+    def test_obfuscate_all_strategies_adds_noise_image_and_changes_text(self) -> None:
+        """Composition ALL yields image XObjects and different pdfplumber text."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output_path = Path(tmp_dir) / "all.pdf"
+            with pikepdf.open(FIXTURE_PATH) as input_pdf:
+                out = obfuscate(
+                    input_pdf,
+                    strategies=[ObfuscationStrategy.ALL],
+                    payload="Probe",
+                    include_default_glitch_tokens=False,
+                    seed=11,
+                    noise_dpi=72,
+                )
+                out.save(output_path)
+            with pikepdf.open(output_path) as pdf:
+                self.assertGreater(_count_image_xobjects(pdf.pages[0]), 0)
+            with pdfplumber.open(FIXTURE_PATH) as a, pdfplumber.open(output_path) as b:
+                t0 = "\n".join(p.extract_text() or "" for p in a.pages)
+                t1 = "\n".join(p.extract_text() or "" for p in b.pages)
+            self.assertNotEqual(t0, t1)
 
 
 if __name__ == "__main__":
